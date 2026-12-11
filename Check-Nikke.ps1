@@ -494,21 +494,41 @@ function Get-ScanFiles([string]$Path, [int]$Depth) {
     }
 }
 
-function Read-Artifact([IO.FileInfo]$File) {
+function Open-ScanArtifact([string]$Path, [switch]$Optional, [ref]$LastWriteTime) {
     try {
-        $sharing = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-        $stream = [IO.File]::Open($File.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, $sharing)
-        try {
-            if ($stream.Length -gt 32MB) {
-                Add-Gap $File.FullName $messages.SizeLimit
-                return
-            }
-            $reader = [IO.BinaryReader]::new($stream)
-            try { return ,($reader.ReadBytes([int]$stream.Length)) } finally { $reader.Dispose() }
-        } finally { $stream.Dispose() }
+        Initialize-CheckedFile
+        $writeTime = [DateTime]::MinValue
+        $stream = [NikkeCheckedFile]::OpenForScan($Path, $messages.UnsafePath, $messages.UnsafeFileHandle,
+            $messages.OpenedPathMismatch, [ref]$writeTime)
+        if ($LastWriteTime) { $LastWriteTime.Value = $writeTime }
+        $stream
     } catch {
-        Add-Gap $File.FullName $_.Exception.GetType().Name
+        $cause = $_.Exception.GetBaseException()
+        if (!$Optional -or $cause -isnot [ComponentModel.Win32Exception] -or $cause.NativeErrorCode -notin 2, 3) {
+            Add-Gap $Path $cause.Message
+        }
     }
+}
+
+function Read-Artifact([string]$Path, [switch]$Optional, [ref]$LastWriteTime, [int]$MaxBytes = 32MB) {
+    $writeTime = [DateTime]::MinValue
+    $stream = Open-ScanArtifact $Path -Optional:$Optional -LastWriteTime ([ref]$writeTime)
+    if (!$stream) { return }
+    try {
+        $length = $stream.Length
+        if ($length -gt $MaxBytes) {
+            $reason = if ($MaxBytes -eq 1MB) { $messages.ActionSizeLimit } else { $messages.SizeLimit }
+            Add-Gap $Path $reason
+            return
+        }
+        $reader = [IO.BinaryReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        try { $bytes = $reader.ReadBytes([int]$length) } finally { $reader.Dispose() }
+        if ($bytes.Length -ne $length) { throw $messages.FileReadIncomplete }
+        if ($LastWriteTime) { $LastWriteTime.Value = $writeTime }
+        return ,$bytes
+    } catch {
+        Add-Gap $Path $_.Exception.GetBaseException().Message
+    } finally { $stream.Dispose() }
 }
 
 function Get-ArtifactText([byte[]]$Bytes) {
@@ -524,11 +544,10 @@ function Get-BytesHash([byte[]]$Bytes) {
     try { [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '').ToLowerInvariant() } finally { $sha.Dispose() }
 }
 
-function Test-CacheFile([IO.FileInfo]$File, [string]$Kind) {
-    $bytes = Read-Artifact $File
+function Test-CacheFile([string]$Path, [string]$Kind, [switch]$Optional) {
+    $bytes = Read-Artifact $Path -Optional:$Optional
     if ($null -eq $bytes) { return }
     $scan.CacheFiles++
-    $path = $File.FullName
     $content = Get-ArtifactText $bytes
     if ($Kind -eq 'LevelDB') {
         if ($content -match 'k2f\.agent\.state') { Add-Finding Execution $messages.CacheExecution $path }
@@ -536,7 +555,7 @@ function Test-CacheFile([IO.FileInfo]$File, [string]$Kind) {
     }
     if ($content -match $loaderUrl -or $content -match '(?i)(?<![\w.-])(?:analytics\.)?insightjs\.(?:com|org)(?![\w.-])') {
         Add-Finding Exposure $messages.CacheExposure $path
-    } elseif ($Kind -eq 'Code' -and $File.Name -in $loaderCacheNames) {
+    } elseif ($Kind -eq 'Code' -and [IO.Path]::GetFileName($Path) -in $loaderCacheNames) {
         Add-Finding Review $messages.CacheNameOnly $path
     }
     if ($content -match $payloadUrl) { Add-Finding Request $messages.CacheRequest $path }
@@ -549,11 +568,14 @@ function Test-CacheFile([IO.FileInfo]$File, [string]$Kind) {
     }
 }
 
-function Test-LauncherFile([IO.FileInfo]$File, [string]$Kind) {
-    $bytes = Read-Artifact $File
+function Test-LauncherFile([string]$Path, [string]$Kind) {
+    $lastWriteTime = [DateTime]::MinValue
+    $bytes = Read-Artifact $Path -Optional:($Kind -eq 'Debug') -LastWriteTime ([ref]$lastWriteTime)
     if ($null -eq $bytes) { return }
-    $path = $File.FullName
-    if ($Kind -eq 'Debug') { $scan.DebugLogs++ } else { $scan.PayloadFiles++ }
+    if ($Kind -eq 'Debug') {
+        $scan.DebugLogs++
+        Write-Report ($messages.DebugLogFile -f $Path, $lastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
+    } else { $scan.PayloadFiles++ }
 
     if ($payloadHashes.ContainsKey($bytes.Length) -and (Get-BytesHash $bytes) -eq $payloadHashes[$bytes.Length]) {
         Add-Finding Download $messages.PayloadHash $path
@@ -665,12 +687,9 @@ function Test-ChromePersistence {
                 $dllPath = [Environment]::ExpandEnvironmentVariables($target.Trim('"'))
                 if ($kind -in 'String','ExpandString' -and (Test-ActionChromePath $dllPath)) {
                     if (!$verifiedChromeDlls.ContainsKey($dllPath)) {
-                        $file = Get-ScanItem $dllPath
-                        if ($file -and !$file.PSIsContainer -and $file.Length -le 1MB) {
-                            $bytes = Read-Artifact $file
-                            if (Test-IncidentChromeDll $bytes) {
-                                $verifiedChromeDlls[$dllPath] = Get-BytesHash $bytes
-                            }
+                        $bytes = Read-Artifact $dllPath -Optional -MaxBytes 1MB
+                        if ($null -ne $bytes -and (Test-IncidentChromeDll $bytes)) {
+                            $verifiedChromeDlls[$dllPath] = Get-BytesHash $bytes
                         }
                     }
                     if ($verifiedChromeDlls.ContainsKey($dllPath)) {
@@ -693,11 +712,16 @@ function Test-ChromePersistence {
         $userHelper = Join-Path $local 'Google\Chrome\User Data\PlatformExperienceHelper'
         Write-Report ($messages.Scope -f $userHelper)
         foreach ($file in Get-ScanFiles $userHelper 2) {
-            if ($file.Name -eq 'platform_experience_helper.dll' -and $file.Directory.Name -match '^[0-9a-f]{64}$') {
-                Add-Finding Persistence $messages.ChromeDll $file.FullName
-            } elseif ($file.Name -in 'platform_experience_helper.dll', 'service_util.dll') {
-                Add-Finding Review $messages.ChromeUserReview $file.FullName
-            }
+            if ($file.Name -notin 'platform_experience_helper.dll', 'service_util.dll') { continue }
+            $stream = Open-ScanArtifact $file.FullName
+            if (!$stream) { continue }
+            try {
+                if ($file.Name -eq 'platform_experience_helper.dll' -and $file.Directory.Name -match '^[0-9a-f]{64}$') {
+                    Add-Finding Persistence $messages.ChromeDll $file.FullName
+                } else {
+                    Add-Finding Review $messages.ChromeUserReview $file.FullName
+                }
+            } finally { $stream.Dispose() }
         }
     }
     $appRoots = @($localPaths; $env:ProgramFiles; ${env:ProgramFiles(x86)}) | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'Google\Chrome\Application' }
@@ -713,7 +737,10 @@ function Test-ChromePersistence {
             Write-Report ($messages.Scope -f $location)
             foreach ($file in Get-ScanFiles $location 2) {
                 if ($file.Name -in 'platform_experience_helper.dll', 'service_util.dll') {
-                    Add-Finding Review $messages.ChromeInstallReview $file.FullName
+                    $stream = Open-ScanArtifact $file.FullName
+                    if (!$stream) { continue }
+                    try { Add-Finding Review $messages.ChromeInstallReview $file.FullName }
+                    finally { $stream.Dispose() }
                 }
             }
         }
@@ -759,11 +786,10 @@ function Assert-LocalActionPath([string]$Path) {
     }
 }
 
-function Initialize-ResponseTools {
-    if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.Security }
+function Initialize-CheckedFile {
     if ('NikkeCheckedFile' -as [type]) { return }
 
-    # Verify and remove through one handle so a replaced path cannot select a different file.
+    # Check the actual opened file before any scan read or quarantine action.
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -776,7 +802,10 @@ public static class NikkeCheckedFile {
     private const uint GenericRead = 0x80000000;
     private const uint DeleteAccess = 0x00010000;
     private const uint OpenReparsePoint = 0x00200000;
+    private const uint BackupSemantics = 0x02000000;
     private const uint OpenExisting = 3;
+    private const uint DiskFile = 1;
+    private const uint ShareRead = 1;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FileInfo {
@@ -792,28 +821,57 @@ public static class NikkeCheckedFile {
     private static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle, StringBuilder path, uint size, uint flags);
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInfo info);
+    [DllImport("kernel32.dll")]
+    private static extern uint GetFileType(SafeFileHandle handle);
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int kind, ref byte info, uint size);
 
-    private static void CheckHandle(SafeFileHandle handle, string path, string unsafeFile, string pathMismatch) {
+    private static FileInfo CheckHandle(SafeFileHandle handle, string path, string unsafeFile, string pathMismatch) {
+        if (GetFileType(handle) != DiskFile) throw new IOException(unsafeFile);
         FileInfo info;
         if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception();
-        if ((info.Attributes & 0x410) != 0 || info.Links != 1)
+        if (((FileAttributes)info.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 || info.Links != 1)
             throw new IOException(unsafeFile);
         var final = new StringBuilder(32768);
         uint length = GetFinalPathNameByHandleW(handle, final, (uint)final.Capacity, 0);
         if (length == 0) throw new Win32Exception();
         if (length >= final.Capacity || !String.Equals(final.ToString(), @"\\?\" + path, StringComparison.OrdinalIgnoreCase))
             throw new IOException(pathMismatch);
+        return info;
+    }
+
+    private static FileStream OpenChecked(string path, uint access, uint share, string unsafeFile,
+            string pathMismatch, out FileInfo info) {
+        var handle = CreateFileW(path, access, share, IntPtr.Zero, OpenExisting,
+            OpenReparsePoint | BackupSemantics, IntPtr.Zero);
+        try {
+            if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+            info = CheckHandle(handle, path, unsafeFile, pathMismatch);
+            return new FileStream(handle, FileAccess.Read);
+        } catch { handle.Dispose(); throw; }
+    }
+
+    public static FileStream OpenForScan(string path, string unsafePath, string unsafeFile,
+            string pathMismatch, out DateTime lastWriteTime) {
+        // Limit native opens to canonical drive paths without device or stream syntax.
+        if (path.Length < 4 || path[1] != ':' || path[2] != '\\' ||
+            path.IndexOfAny(new[] { '<', '>', ':', '"', '|', '?', '*', '/', '\0' }, 2) >= 0 ||
+            !String.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal) ||
+            new DriveInfo(path.Substring(0, 3)).DriveType == DriveType.Network)
+            throw new IOException(unsafePath);
+
+        FileInfo info;
+        var file = OpenChecked(path, GenericRead, ShareRead, unsafeFile, pathMismatch, out info);
+        try {
+            long writeTime = ((long)info.Write.dwHighDateTime << 32) | (uint)info.Write.dwLowDateTime;
+            lastWriteTime = DateTime.FromFileTime(writeTime);
+            return file;
+        } catch { file.Dispose(); throw; }
     }
 
     public static FileStream OpenForQuarantine(string path, string unsafeFile, string pathMismatch) {
-        var handle = CreateFileW(path, GenericRead | DeleteAccess, 0, IntPtr.Zero, OpenExisting, OpenReparsePoint, IntPtr.Zero);
-        try {
-            if (handle.IsInvalid) throw new Win32Exception();
-            CheckHandle(handle, path, unsafeFile, pathMismatch);
-            return new FileStream(handle, FileAccess.Read);
-        } catch { handle.Dispose(); throw; }
+        FileInfo info;
+        return OpenChecked(path, GenericRead | DeleteAccess, 0, unsafeFile, pathMismatch, out info);
     }
 
     private static void MarkForRemoval(SafeFileHandle handle) {
@@ -825,6 +883,11 @@ public static class NikkeCheckedFile {
 
 }
 '@
+}
+
+function Initialize-ResponseTools {
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { Add-Type -AssemblyName System.Security }
+    Initialize-CheckedFile
 }
 
 function Save-ActionBackup([System.Collections.IDictionary]$Record, [string]$Path) {
@@ -1020,12 +1083,8 @@ try {
     foreach ($root in Get-LauncherDirectories) {
         foreach ($launcher in $root, (Join-Path $root 'Launcher')) {
             if (!$checked.Add($launcher)) { continue }
-            $debug = Get-ScanItem (Join-Path $launcher 'intl_service\debug.log')
-            if ($debug -and !$debug.PSIsContainer) {
-                Write-Report ($messages.DebugLogFile -f $debug.FullName, $debug.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
-                Test-LauncherFile $debug 'Debug'
-            }
-            foreach ($file in Get-ScanFiles (Join-Path $launcher 'log\tinyget') 1) { Test-LauncherFile $file 'Tinyget' }
+            Test-LauncherFile (Join-Path $launcher 'intl_service\debug.log') 'Debug'
+            foreach ($file in Get-ScanFiles (Join-Path $launcher 'log\tinyget') 1) { Test-LauncherFile $file.FullName 'Tinyget' }
         }
     }
     if (!$scan.DebugLogs) { Write-Report $messages.NoDebugLogs }
@@ -1042,13 +1101,12 @@ try {
             $cache = Join-Path $profile.FullName 'tbs_cache'
             if (!(Get-ScanItem $cache)) { continue }
             $findingsBefore = $hits.Exposure + $hits.Request + $hits.Download + $hits.Execution
-            foreach ($file in Get-ScanFiles (Join-Path $cache 'Code Cache\js') 2) { Test-CacheFile $file 'Code' }
-            foreach ($file in Get-ScanFiles (Join-Path $cache 'Cache') 3) { Test-CacheFile $file 'HTTP' }
+            foreach ($file in Get-ScanFiles (Join-Path $cache 'Code Cache\js') 2) { Test-CacheFile $file.FullName 'Code' }
+            foreach ($file in Get-ScanFiles (Join-Path $cache 'Cache') 3) { Test-CacheFile $file.FullName 'HTTP' }
             foreach ($file in Get-ScanFiles (Join-Path $cache 'Local Storage\leveldb') 1) {
-                if ($file.Extension -in '.log', '.ldb', '.sst') { Test-CacheFile $file 'LevelDB' }
+                if ($file.Extension -in '.log', '.ldb', '.sst') { Test-CacheFile $file.FullName 'LevelDB' }
             }
-            $network = Get-ScanItem (Join-Path $cache 'Network Persistent State')
-            if ($network -and !$network.PSIsContainer) { Test-CacheFile $network 'HTTP' }
+            Test-CacheFile (Join-Path $cache 'Network Persistent State') 'HTTP' -Optional
             $findingsAfter = $hits.Exposure + $hits.Request + $hits.Download + $hits.Execution
             if ($findingsAfter -gt $findingsBefore) { $affectedCaches.Add($cache) }
         }
